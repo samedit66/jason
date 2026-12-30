@@ -1,0 +1,20 @@
+[package]
+name = "jason_native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inventory = "0.3"
+base64-simd = { version = "0.8", default-features = false, features = ["detect"] }
+rustler = "0.39"
+smallvec = "1"
+jiter = { version = "0.21", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

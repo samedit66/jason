@@ -7,6 +7,7 @@ defmodule Jason.Mixfile do
   def project() do
     [
       app: :jason,
+      compilers: [:jason_native] ++ Mix.compilers(),
       version: @version,
       elixir: "~> 1.4",
       start_permanent: Mix.env() == :prod,
@@ -30,7 +31,7 @@ defmodule Jason.Mixfile do
     [
       {:decimal, "~> 1.0 or ~> 2.0 or ~> 3.0", optional: true},
       {:dialyxir, "~> 1.0", only: [:dev, :test], runtime: false},
-      {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
+      {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}
     ] ++ maybe_stream_data()
   end
 
@@ -50,12 +51,14 @@ defmodule Jason.Mixfile do
 
   defp description() do
     """
-    A blazing fast JSON parser and generator in pure Elixir.
+    JSON parser and generator for Elixir with an optional Rust decoder.
     """
   end
 
   defp package() do
     [
+      files:
+        ~w(lib mix.exs README.md CHANGELOG.md LICENSE native/Cargo.toml native/Cargo.lock native/build.rs native/src),
       maintainers: ["Michał Muskała"],
       licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url}
@@ -71,5 +74,47 @@ defmodule Jason.Mixfile do
       source_url: @source_url,
       extras: ["README.md", "CHANGELOG.md", "LICENSE"]
     ]
+  end
+end
+
+defmodule Mix.Tasks.Compile.JasonNative do
+  use Mix.Task.Compiler
+
+  def run(_) do
+    dest = Path.join(Mix.Project.app_path(), "priv/jason_native")
+
+    {source, ext} =
+      case :os.type() do
+        {:unix, :darwin} -> {"libjason_native.dylib", ".so"}
+        {:win32, _} -> {"jason_native.dll", ".dll"}
+        _ -> {"libjason_native.so", ".so"}
+      end
+
+    target = dest <> ext
+    cargo = System.find_executable("cargo")
+
+    if System.get_env("JASON_NATIVE") == "0" or is_nil(cargo) do
+      File.rm(target)
+      {:noop, []}
+    else
+      args =
+        ~w(build --locked --release --manifest-path native/Cargo.toml --target-dir native/target)
+
+      {_, status} =
+        System.cmd(cargo, args, into: IO.stream(:stdio, :line), stderr_to_stdout: true)
+
+      if status != 0, do: Mix.raise("Rust build failed. Set JASON_NATIVE=0 for pure Elixir.")
+
+      lib = Path.join("native/target/release", source)
+
+      if Mix.Utils.stale?([lib], [target]) do
+        File.mkdir_p!(Path.dirname(target))
+        File.cp!(lib, target <> ".tmp")
+        File.rename!(target <> ".tmp", target)
+        {:ok, []}
+      else
+        {:noop, []}
+      end
+    end
   end
 end

@@ -27,3 +27,4 @@ erl_crash.dump
 /bench/_build
 /bench/deps
 /bench/benchmark.benchee
+/native/target

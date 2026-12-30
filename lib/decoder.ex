@@ -45,7 +45,7 @@ defmodule Jason.Decoder do
 
   defrecordp :decode, [keys: nil, strings: nil, objects: nil, floats: nil]
 
-  def parse(data, opts) when is_binary(data) do
+  def parse_elixir(data, opts) when is_binary(data) do
     key_decode = key_decode_function(opts)
     string_decode = string_decode_function(opts)
     float_decode = float_decode_function(opts)
@@ -166,6 +166,100 @@ defmodule Jason.Decoder do
     # use apply to avoid warnings in newer Elixir versions
     @integer_digit_limit apply(Application, :get_env, [:jason, :decoding_integer_digit_limit, 1024])
   end
+
+  # Pass two binary keys directly to avoid unpacking a list in the NIF.
+  # Match the atoms separately so the VM need not compare a literal keyword list.
+  def extract(data, [first, second] = path, [{option, codec}])
+      when option === :decode and codec === :base64 and is_binary(data) and
+             byte_size(data) <= 8192 and is_binary(first) and is_binary(second) do
+    case Jason.Native.extract_pair(data, first, second, @integer_digit_limit) do
+      :fallback -> extract_fallback(data, path, true)
+      bytes -> bytes
+    end
+  catch
+    :error, :nif_not_loaded -> extract_fallback(data, path, true)
+  end
+
+  def extract(input, path, opts) when is_list(path) do
+    data = IO.iodata_to_binary(input)
+
+    base64 =
+      case opts do
+        [] -> false
+        [decode: :base64] -> true
+        _ -> raise ArgumentError, "expected no options or decode: :base64"
+      end
+
+    case extract_native(data, path, base64) do
+      :fallback -> extract_fallback(data, path, base64)
+      value -> value
+    end
+  end
+
+  def extract(_, _, _), do: raise(ArgumentError, "expected a list of keys or indices")
+
+  defp extract_native(data, path, base64) do
+    if byte_size(data) <= 8192 do
+      Jason.Native.extract(data, path, base64, @integer_digit_limit)
+    else
+      Jason.Native.extract_large(data, path, base64, @integer_digit_limit)
+    end
+  catch
+    :error, :nif_not_loaded -> :fallback
+  end
+
+  defp extract_fallback(data, path, base64) do
+    value = fetch(Jason.decode!(data), path)
+
+    cond do
+      not base64 -> value
+      is_binary(value) -> Base.decode64!(value)
+      true -> raise ArgumentError, "expected a Base64 string at #{inspect(path)}"
+    end
+  end
+
+  defp fetch(value, []), do: value
+
+  defp fetch(map, [key | rest]) when is_map(map) and is_binary(key) do
+    case Map.fetch(map, key) do
+      {:ok, value} -> fetch(value, rest)
+      :error -> raise ArgumentError, "missing JSON key #{inspect(key)}"
+    end
+  end
+
+  defp fetch(list, [index | rest]) when is_list(list) and is_integer(index) and index >= 0 do
+    case Enum.fetch(list, index) do
+      {:ok, value} -> fetch(value, rest)
+      :error -> raise ArgumentError, "missing JSON index #{index}"
+    end
+  end
+
+  defp fetch(_, _),
+    do: raise(ArgumentError, "expected a matching string key or non-negative array index")
+
+  def parse(data, opts) when is_binary(data) do
+    case parse_native(data, opts) do
+      :fallback -> parse_elixir(data, opts)
+      result -> result
+    end
+  end
+
+  # For tiny documents the NIF call costs more than the parser saves.
+  def parse_native(data, _) when byte_size(data) < 128, do: :fallback
+
+  def parse_native(data, %{keys: keys, strings: strings, objects: objects, floats: :native})
+      when keys in [:strings, :atoms, :atoms!] and strings in [:copy, :reference] and
+             objects in [:maps, :ordered_objects] do
+    if byte_size(data) <= 8192 do
+      Jason.Native.small(data, strings == :copy, keys, objects, @integer_digit_limit)
+    else
+      Jason.Native.large(data, strings == :copy, keys, objects, @integer_digit_limit)
+    end
+  catch
+    :error, :nif_not_loaded -> :fallback
+  end
+
+  def parse_native(_, _), do: :fallback
 
   defp number(<<byte, rest::bits>>, original, skip, stack, decode, len)
        when byte in ~c'0123456789' do

@@ -1,6 +1,6 @@
 defmodule Jason do
   @moduledoc """
-  A blazing fast JSON parser and generator in pure Elixir.
+  JSON parser and generator for Elixir with an optional Rust decoder.
   """
 
   alias Jason.{Encode, Decoder, DecodeError, EncodeError, Formatter}
@@ -42,7 +42,7 @@ defmodule Jason do
 
     * `:floats` - controls how floats are decoded. Possible values are:
 
-      * `:native` (default) - Native conversion from binary to float using `:erlang.binary_to_float/1`,
+      * `:native` (default) - Decode JSON fractions and exponents as native floats,
       * `:decimals` - uses `Decimal.new/1` to parse the binary into a Decimal struct with arbitrary precision.
 
     * `:objects` - controls how objects are decoded. Possible values are:
@@ -92,6 +92,35 @@ defmodule Jason do
       {:error, error} -> raise error
     end
   end
+
+  @type extract_path :: [String.t() | non_neg_integer()]
+  @type extract_opt :: {:decode, :base64}
+
+  @doc """
+  Extracts a value using string keys and zero-based array indices.
+  An empty path selects the root. With `:decode` set to `:base64`, decodes
+  the selected string using standard padded Base64.
+
+      iex> Jason.extract(~S({"files":[{"data":"SGk="}]}), ["files", 0, "data"], decode: :base64)
+      {:ok, "Hi"}
+
+      iex> Jason.extract(~S({"field":null}), ["field"])
+      {:ok, nil}
+  """
+  @spec extract(iodata(), extract_path(), [extract_opt()]) ::
+          {:ok, term()} | {:error, DecodeError.t() | %ArgumentError{}}
+  def extract(input, path, opts \\ []) do
+    {:ok, extract!(input, path, opts)}
+  rescue
+    error in [DecodeError, ArgumentError] -> {:error, error}
+  end
+
+  @doc """
+  Like `extract/3`, raising `Jason.DecodeError` on invalid JSON and
+  `ArgumentError` on a missing or invalid path, invalid option or invalid Base64.
+  """
+  @spec extract!(iodata(), extract_path(), [extract_opt()]) :: term()
+  def extract!(input, path, opts \\ []), do: Decoder.extract(input, path, opts)
 
   @doc """
   Generates JSON corresponding to `input`.

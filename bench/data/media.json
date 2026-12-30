@@ -1,0 +1,11 @@
+{
+  "event": "media",
+  "sequenceNumber": "2",
+  "media": {
+    "track": "inbound",
+    "chunk": "1",
+    "timestamp": "5",
+    "payload": "07qzsK6srbG4ubi5u7u2tLe+xsrXZVFd49TSy8LBz2BJPzgvLC0vLy4vMjMvLS40OT5O0LqzsK6srbG4ubi5u7u2tLi/xsrYY1Fe4dTRy8HB0F5JPzcvLC0vLy4vMjMvLS40OT5PzrmysK6srbG4ubi5u7u2tLi/xsvZYFFf4NTRysHB0l1IPzcvLC0vLy4vMjMvLS40Oj5RzbmysK6srQ=="
+  },
+  "streamSid": "MZ1234567890abcdef1234567890abcdef"
+}
