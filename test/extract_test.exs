@@ -7,6 +7,60 @@ defmodule Jason.ExtractTest do
   @compact String.replace(@frame, ~r/\s+/, "")
   @payload Jason.decode!(@frame)["media"]["payload"]
 
+  test "the standard decoder supports extraction without changing full decoding" do
+    expected = Base.decode64!(@payload)
+    assert Jason.decode!(@frame, extract: @path, decode: :base64) == expected
+    assert {:ok, ^expected} = Jason.decode([@frame], decode: :base64, extract: @path)
+    assert Jason.decode!(@frame, extract: @path) == @payload
+    assert {:ok, nil} = Jason.decode(~s({"a":[null]}), extract: ["a", 0])
+    assert Jason.decode!(@frame, extract: []) == Jason.decode!(@frame)
+    assert {:error, %Jason.DecodeError{}} = Jason.decode(@frame <> "!", extract: @path)
+
+    for opts <- [
+          [extract: ["missing"]],
+          [decode: :base64],
+          [extract: @path, decode: :hex],
+          [keys: :atoms, extract: @path],
+          [extract: @path, keys: :atoms]
+        ] do
+      assert {:error, %ArgumentError{}} = Jason.decode(@frame, opts)
+      assert_raise ArgumentError, fn -> Jason.decode!(@frame, opts) end
+    end
+  end
+
+  test "interleaved lengths, colliding slots and all last-quartet bytes" do
+    for size <- 159..161, pos <- 0..3, byte <- 0..255 do
+      bytes = :binary.copy(<<size>>, size)
+      text = Base.encode64(bytes)
+      {left, <<_, right::binary>>} = :erlang.split_binary(text, byte_size(text) - 4 + pos)
+      changed = <<left::binary, byte, right::binary>>
+      frame = String.replace(@compact, @payload, text)
+      assert Jason.extract!(frame, @path, decode: :base64) == bytes
+      candidate = String.replace(frame, text, changed)
+
+      case Jason.decode(candidate) do
+        {:ok, %{"media" => %{"payload" => value}}} ->
+          case Base.decode64(value) do
+            {:ok, decoded} ->
+              assert Jason.extract!(candidate, @path, decode: :base64) == decoded
+
+            :error ->
+              assert {:error, %ArgumentError{}} = Jason.extract(candidate, @path, decode: :base64)
+          end
+
+        {:error, error} ->
+          assert {:error, ^error} = Jason.extract(candidate, @path, decode: :base64)
+      end
+    end
+
+    for n <- 0..23 do
+      frame = String.duplicate(" ", n) <> @compact
+      assert Jason.extract!(frame, @path, decode: :base64) == Base.decode64!(@payload)
+      bad = String.replace(frame, "inbound", "inbo\nud")
+      assert {:error, %Jason.DecodeError{}} = Jason.extract(bad, @path, decode: :base64)
+    end
+  end
+
   test "matches the two-step decoder for both layouts, iodata and changing payloads" do
     for frame <- [@frame, @compact, [@compact], String.replace(@compact, "inbound", "outbound")] do
       expected = Base.decode64!(Jason.decode!(frame)["media"]["payload"])
@@ -243,7 +297,7 @@ defmodule Jason.ExtractTest do
     end
 
     test "normal scheduler NIFs reject invalid argument types" do
-      assert_raise ArgumentError, fn -> Jason.Native.extract_pair(:bad, "a", "b", 1024) end
+      assert_raise ArgumentError, fn -> Jason.Native.extract_pair(:bad, "a", "b") end
       assert_raise ArgumentError, fn -> Jason.Native.extract("[]", [], true, -1) end
       assert_raise ArgumentError, fn -> Jason.Native.small(:bad, false, :strings, :maps, 1024) end
       assert_raise ArgumentError, fn -> Jason.Native.match_strings("", nil) end
@@ -251,14 +305,14 @@ defmodule Jason.ExtractTest do
 
     test "native paths return bytes directly, with no Elixir fallback" do
       for frame <- [@frame, @compact, ~S({"media":{"payload":"\/w=="}})] do
-        assert Jason.Native.extract_pair(frame, "media", "payload", 1024) ==
+        assert Jason.Native.extract_pair(frame, "media", "payload") ==
                  Base.decode64!(Jason.decode!(frame)["media"]["payload"])
       end
 
       assert "Hi" = Jason.Native.extract(~S([3,{"x":"SGk="}]), [1, "x"], true, 1024)
       assert "SGk=" = Jason.Native.extract(~S([3,{"x":"SGk="}]), [1, "x"], false, 1024)
       frame = String.duplicate(" ", 8192) <> @compact
-      assert :fallback = Jason.Native.extract_pair(frame, "media", "payload", 1024)
+      assert :fallback = Jason.Native.extract_pair(frame, "media", "payload")
       assert Jason.Native.extract_large(frame, @path, true, 1024) == Base.decode64!(@payload)
     end
   end

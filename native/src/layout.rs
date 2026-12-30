@@ -1,4 +1,4 @@
-//! One bounded layout per scheduler thread for repeated two-key Base64 lookups.
+//! Bounded layouts per scheduler thread for repeated two-key Base64 lookups.
 //! No VM terms, pointers into inputs, or string values survive a call.
 //! A miss always goes back through the validating parser.
 use std::cell::RefCell;
@@ -6,8 +6,11 @@ use std::ops::Range;
 
 const MAX: usize = 1024;
 const KEY: usize = 32;
+// Adjacent lengths (e.g. growing counters) need not evict each other.
+// Length only picks a candidate. Collisions still require full validation.
+const SLOTS: usize = 8;
 thread_local! {
-    static LAST: RefCell<Layout> = const { RefCell::new(Layout::EMPTY) };
+    static LAYOUTS: RefCell<[Layout; SLOTS]> = const { RefCell::new([Layout::EMPTY; SLOTS]) };
 }
 
 struct Layout {
@@ -18,6 +21,9 @@ struct Layout {
     width: [u8; MAX],
     len: usize,
     target: Range<usize>,
+    head: usize,
+    tail: usize,
+    suffix: usize,
 }
 
 impl Layout {
@@ -40,6 +46,9 @@ impl Layout {
         width: [0; MAX],
         len: 0,
         target: 0..0,
+        head: 0,
+        tail: 0,
+        suffix: 0,
     };
 }
 
@@ -52,8 +61,8 @@ pub fn lookup<'a>(
     first: &[u8],
     second: &[u8],
 ) -> Option<rustler::Term<'a>> {
-    LAST.with(|last| {
-        let layout = last.borrow();
+    LAYOUTS.with(|layouts| {
+        let layout = &layouts.borrow()[input.len() % SLOTS];
         if layout.len == 0
             || input.len() > MAX
             || layout.sizes != (first.len(), second.len())
@@ -63,7 +72,7 @@ pub fn lookup<'a>(
             return None;
         }
         let start = layout.target.start;
-        let suffix = layout.len - layout.target.end;
+        let suffix = layout.suffix;
         let end = input.len().checked_sub(suffix)?;
         let value = input.get(start..end)?;
 
@@ -71,16 +80,24 @@ pub fn lookup<'a>(
         // ends of the new input. The Base64 decoder validates the interior.
         // Round toward the token so both checks vectorize without a tail.
         let bad = if layout.target.len() >= 64 && value.len() >= 64 {
-            let head = start.next_multiple_of(64);
-            let tail = suffix.next_multiple_of(64);
+            let head = layout.head;
+            let tail = layout.tail;
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             // Full quartets in this range decode to 67..=510 bytes.
             if (92..=680).contains(&value.len()) {
-                let len = base64_simd::STANDARD.decoded_length(value).ok()?;
+                if value.len() & 3 != 0 {
+                    return None;
+                }
+                let padding = if value[value.len() - 1] == b'=' {
+                    1 + usize::from(value[value.len() - 2] == b'=')
+                } else {
+                    0
+                };
+                let len = value.len() / 4 * 3 - padding;
                 // SAFETY: the fused decoder fills the whole output on success.
                 return unsafe {
                     crate::output::write(env, len, |out| {
-                        decode_checked(value, out, &layout, input, head, tail)
+                        decode_checked(value, out, layout, input, head, tail)
                     })
                 };
             }
@@ -103,8 +120,8 @@ pub fn remember(input: &[u8], first: &[u8], second: &[u8], spans: &[(usize, usiz
     if input.len() > MAX || first.len() > KEY || second.len() > KEY {
         return;
     }
-    LAST.with(|last| {
-        let mut layout = last.borrow_mut();
+    LAYOUTS.with(|layouts| {
+        let layout = &mut layouts.borrow_mut()[input.len() % SLOTS];
         // Invalidate before changing any checks, including on early return.
         layout.len = 0;
         layout.width[..input.len()].fill(0);
@@ -115,6 +132,9 @@ pub fn remember(input: &[u8], first: &[u8], second: &[u8], spans: &[(usize, usiz
             pos = range.end;
             if selected {
                 layout.width[range.clone()].fill(255);
+                layout.head = range.start.next_multiple_of(64);
+                layout.suffix = input.len() - range.end;
+                layout.tail = layout.suffix.next_multiple_of(64);
                 layout.target = range;
             } else {
                 // Exclude controls, quotes, backslashes and non-ASCII bytes.
@@ -146,10 +166,9 @@ fn decode_checked(
     head: usize,
     tail: usize,
 ) -> Option<()> {
-    use base64_simd::{AsOut, STANDARD};
     use core::arch::aarch64::*;
-    const LUT: [u8; 128] = {
-        let mut table = [255; 128];
+    const LUT: [u8; 256] = {
+        let mut table = [255; 256];
         let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut i = 0;
         while i < 64 {
@@ -158,8 +177,7 @@ fn decode_checked(
         }
         table
     };
-    // Leave the last quartet (including padding and unused bits) to the
-    // standard decoder. Process the rest in 64-byte windows. The final
+    // Decode the last quartet separately. Process the rest in 64-byte windows. The final
     // window can overlap the previous one, always at a quartet boundary.
     let (a, b) = input.split_at(input.len().checked_sub(4)?);
     if a.len() < 64 || a.len() % 4 != 0 {
@@ -167,7 +185,8 @@ fn decode_checked(
     }
     let (c, d) = out.split_at_mut(a.len() / 4 * 3);
     // SAFETY: the lookup tables cover bytes 64..128 and 43..59.
-    // Every load/store below is bounded by an exact-size slice.
+    // Window slices are exactly 64 input and 48 output bytes. Each mask
+    // slice has src.len() bytes, so each 64-byte chunk has matching masks.
     unsafe {
         let letters = vld1q_u8_x4(LUT.as_ptr().add(64));
         let digits = vld1q_u8(LUT.as_ptr().add(43));
@@ -176,11 +195,9 @@ fn decode_checked(
             vqtbx1q_u8(v, digits, vsubq_u8(x, vdupq_n_u8(43)))
         };
         let mut bad = vdupq_n_u8(0);
-        let mut i = 0;
-        loop {
+        let mut block = |i: usize| {
             let src = &a[i..i + 64];
-            let offset = i / 4 * 3;
-            let dst = &mut c[offset..offset + 48];
+            let dst = &mut c[i / 4 * 3..i / 4 * 3 + 48];
             let g = vld4q_u8(src.as_ptr());
             let (r, s, t, u) = (map(g.0), map(g.1), map(g.2), map(g.3));
             bad = vorrq_u8(bad, vorrq_u8(vorrq_u8(r, s), vorrq_u8(t, u)));
@@ -188,34 +205,54 @@ fn decode_checked(
             let y = vsriq_n_u8::<4>(vshlq_n_u8::<4>(s), vshlq_n_u8::<2>(t));
             let z = vorrq_u8(vshlq_n_u8::<6>(t), u);
             vst3q_u8(dst.as_mut_ptr().cast(), uint8x16x3_t(x, y, z));
-            if i + 64 == a.len() {
-                break;
-            }
-            i = (i + 64).min(a.len() - 64);
+        };
+        let mut offset = 0;
+        while offset + 64 < a.len() {
+            block(offset);
+            offset += 64;
         }
+        block(a.len() - 64);
         // Invalid Base64 lanes are 255. OR structural mismatches into
         // the same accumulator, then perform a single horizontal reduction.
         for (src, offset) in [
             (&data[..head], 0),
             (&data[data.len() - tail..], layout.len - tail),
         ] {
+            let end = offset + src.len();
+            let lower = &layout.min[offset..end];
+            let widths = &layout.width[offset..end];
             for (k, section) in src.chunks_exact(64).enumerate() {
-                for i in 0..4 {
-                    let chunk = &section[i * 16..i * 16 + 16];
-                    let pos = offset + k * 64 + i * 16;
-                    let x = vld1q_u8(chunk.as_ptr());
-                    let lo = vld1q_u8(layout.min[pos..pos + 16].as_ptr());
-                    let span = vld1q_u8(layout.width[pos..pos + 16].as_ptr());
-                    bad = vorrq_u8(bad, vcgtq_u8(vsubq_u8(x, lo), span));
-                }
+                let x = vld1q_u8_x4(section.as_ptr());
+                let lo = vld1q_u8_x4(lower.as_ptr().add(64 * k));
+                let span = vld1q_u8_x4(widths.as_ptr().add(64 * k));
+                let check = |x, lo, span| vcgtq_u8(vsubq_u8(x, lo), span);
+                let a = vorrq_u8(check(x.0, lo.0, span.0), check(x.1, lo.1, span.1));
+                let b = vorrq_u8(check(x.2, lo.2, span.2), check(x.3, lo.3, span.3));
+                bad = vorrq_u8(bad, vorrq_u8(a, b));
             }
         }
         if vmaxvq_u8(bad) > 63 {
             return None;
         }
     }
-    let remaining = d.len();
-    (STANDARD.decode(b, d.as_out()).ok()?.len() == remaining).then_some(())
+    // Output length accounts for up to two trailing '=' bytes. Reject
+    // misplaced padding and non-zero unused bits. The normal parser handles
+    // any inputs requiring Elixir's more permissive Base.decode64! semantics.
+    let r = LUT[b[0] as usize];
+    let s = LUT[b[1] as usize];
+    let t = if d.len() >= 2 { LUT[b[2] as usize] } else { 0 };
+    let u = if d.len() == 3 { LUT[b[3] as usize] } else { 0 };
+    if (r | s | t | u) > 63 || (d.len() == 1 && (s & 15) != 0) || (d.len() == 2 && (t & 3) != 0) {
+        return None;
+    }
+    d[0].write(r << 2 | s >> 4);
+    if d.len() >= 2 {
+        d[1].write(s << 4 | t >> 2);
+    }
+    if d.len() == 3 {
+        d[2].write(t << 6 | u);
+    }
+    Some(())
 }
 
 // Two overlapping word comparisons cover every byte of short keys.
@@ -224,7 +261,8 @@ fn decode_checked(
 fn matches_key(expected: &[u8; KEY], key: &[u8]) -> bool {
     let n = key.len();
     if (4..=8).contains(&n) {
-        (expected[..4] == key[..4]) & (expected[n - 4..n] == key[n - 4..])
+        let word = |x: &[u8]| u32::from_ne_bytes(x[..4].try_into().unwrap());
+        (word(expected) == word(key)) & (word(&expected[n - 4..]) == word(&key[n - 4..]))
     } else {
         &expected[..n] == key
     }

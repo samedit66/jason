@@ -12,15 +12,18 @@ Direct NIF calls include path lookup, validation, Base64 and binary creation,
 but skip the public wrapper. Every result is checked before timing.
 Times are ns/frame. Speedup compares the public API to upstream.
 
-| Input | Upstream + Base | Rust full + Base | Direct NIF | extract! | Speedup |
-|---|---:|---:|---:|---:|---:|
-| Original formatting | 2801.9 | 1720.7 | 58.0 | 63.3 | 44.3× |
-| Compact | 2621.5 | 1701.3 | 56.6 | 62.1 | 42.2× |
-| 256 changing frames, 160 bytes decoded | 2688.9 | 1713.8 | 60.6 | 67.5 | 39.8× |
-| 256 frames, 48–303 bytes decoded | 2917.5 | 1823.5 | 54.9 | 61.0 | 47.8× |
+The selection column uses
+`Jason.decode!(frame, extract: ["media", "payload"], decode: :base64)`.
 
-The changing stream would require 53.8 ns for 50×. The direct NIF alone
-took 60.6 ns, leaving a further 6.9 ns for the public wrapper in this run.
+| Input | Upstream + Base | Rust full + Base | Direct NIF | decode! selection | extract! | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Original formatting | 2704.4 | 1565.0 | 52.8 | 58.8 | 58.3 | 46.4× |
+| Compact | 2580.5 | 1553.5 | 52.4 | 58.1 | 57.7 | 44.7× |
+| 256 changing frames, 160 bytes decoded | 2625.4 | 1563.3 | 49.7 | 56.0 | 56.1 | 46.8× |
+| 256 frames, 48–303 bytes decoded | 2842.4 | 1750.8 | 52.2 | 58.4 | 57.9 | 49.1× |
+
+The changing stream would require 52.5 ns for 50×. The gap between the
+direct NIF and public extract! medians was 6.4 ns in this run.
 
 Run `mix deps.get` and `RAW=1 sh bench/compare.sh` from the checkout.
 The script compiles upstream commit `4ede428` as `OriginalJason` and runs it
@@ -28,27 +31,33 @@ alongside the production fork in one VM. Each job runs nine rounds of
 102,400 independent calls, reversing order between rounds and collecting
 garbage before each sample. No messages are batched.
 
-A separate paired test compared the previous 2 KiB resource writer and
-the prototype with separate option guards, short-key comparisons, NEON and
-a 4 KiB writer. The native module was renamed to load both versions in one VM.
-The prototype was faster in each of 13 alternating rounds on every input.
+A separate paired comparison ran both implementations in one VM with
+different module names. The new implementation was faster in all 13
+alternating rounds on the changing stream. Compiling with
+`-C target-cpu=native` yielded 55.81 ns on that stream versus 55.83 ns
+with the standard release settings, so no CPU override is required.
 
-| Input | Previous extract! (ns) | Prototype extract! (ns) |
+| Input | b248f8f extract! (ns) | Current extract! (ns) |
 |---|---:|---:|
-| Original formatting | 77.99 | 62.47 |
-| Compact | 77.71 | 62.03 |
-| Changing stream | 87.18 | 68.19 |
-| Variable length | 92.71 | 65.29 |
+| Original formatting | 61.80 | 59.29 |
+| Compact | 61.64 | 57.72 |
+| Changing stream | 66.70 | 55.83 |
+| Variable length | 60.54 | 58.17 |
 
 The former specialized Jason.Media measured 145.9 ns on the changing
 stream in an earlier run. The old builds are not shipped.
 
 The changing stream varies sequence number, chunk, timestamp and audio.
 The variable-length case keeps the rest of the compact frame fixed.
-Interleaved layouts or scheduler changes can miss the one-entry layout cache.
-A miss still parses and validates the input.
+The changing frames span 372–379 bytes. Each scheduler thread holds eight
+layout slots indexed by length modulo eight. This costs about 17 KiB per
+thread. The length selects a candidate only. Every hit checks the requested
+keys, the complete JSON structure, the other values and the Base64 bytes.
+A collision or scheduler change can trigger a full validating scan.
+The benchmark measures a warmed, repeated stream. One-off formats and
+real network traffic can have higher miss rates.
 
-## Full decode
+## Full decode (earlier measurements at b248f8f)
 
 Median µs/document for `decode!` with default options, without Base64.
 Nine alternating rounds with max(5, floor(4,000,000 / input bytes)) calls
@@ -88,9 +97,9 @@ alive, so sparse retention may increase memory use. The per-thread writer
 also holds its current block. The arm64 NIF grew from 401,504 to 401,520 bytes.
 
 The wrapper checks option atoms separately. Short keys of 4–8 bytes use
-two overlapping word comparisons. The four-argument NIF keeps the configured
-integer digit limit. Removing that argument did not yield a consistent
-stream improvement. On AArch64 with NEON, a single SIMD accumulator collects
-invalid Base64 lanes and structural mismatches. The standard decoder checks
-the last quartet, including padding. The writer publishes only initialized
-bytes after successful validation.
+two overlapping word comparisons. The three-argument NIF handles the default
+integer digit limit. Custom limits use the general NIF. On AArch64 with
+NEON a single SIMD accumulator collects invalid Base64 lanes and structural
+mismatches. A scalar lookup checks the final quartet, including padding and
+unused bits. Failures are retried through the regular decoder to preserve
+Elixir error and padding behavior. The arm64 NIF remains 401,520 bytes.

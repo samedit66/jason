@@ -11,7 +11,7 @@ defmodule Jason.Native do
     end
   end
 
-  def extract_pair(_input, _first, _second, _limit), do: :erlang.nif_error(:nif_not_loaded)
+  def extract_pair(_input, _first, _second), do: :erlang.nif_error(:nif_not_loaded)
   def extract_large(_input, _path, _base64, _limit), do: :erlang.nif_error(:nif_not_loaded)
   def extract(_input, _path, _base64, _limit), do: :erlang.nif_error(:nif_not_loaded)
   def match_strings(_input, _pattern), do: :erlang.nif_error(:nif_not_loaded)

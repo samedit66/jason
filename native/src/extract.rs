@@ -165,13 +165,12 @@ fn search<'a>(
     .run(&steps)
 }
 
-stack_nif!(extract_pair, input, first, second, limit);
+stack_nif!(extract_pair, input, first, second);
 fn extract_pair<'a>(
     env: Env<'a>,
     input: Binary<'a>,
     first: Binary<'a>,
     second: Binary<'a>,
-    limit: usize,
 ) -> Term<'a> {
     if input.len() > 8192 {
         return crate::fallback().encode(env);
@@ -181,12 +180,23 @@ fn extract_pair<'a>(
     {
         return value;
     }
+    pair_miss(env, input, first, second)
+}
+
+#[cold]
+#[inline(never)]
+fn pair_miss<'a>(
+    env: Env<'a>,
+    input: Binary<'a>,
+    first: Binary<'a>,
+    second: Binary<'a>,
+) -> Term<'a> {
     let path = [Step::Key(first.as_slice()), Step::Key(second.as_slice())];
     let mut search = Search {
         env,
         input,
         base64: true,
-        limit,
+        limit: 1024,
         result: None,
         spans: Some(SmallVec::new()),
     };

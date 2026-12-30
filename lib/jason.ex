@@ -18,7 +18,13 @@ defmodule Jason do
 
   @type objects :: :maps | :ordered_objects
 
-  @type decode_opt :: {:keys, keys} | {:strings, strings} | {:floats, floats} | {:objects, objects}
+  @type extract_path :: [String.t() | non_neg_integer()]
+  @type extract_opt :: {:decode, :base64}
+  @type decode_opt ::
+          {:keys, keys} | {:strings, strings} | {:floats, floats} | {:objects, objects}
+          | {:extract, extract_path()} | extract_opt()
+
+  @decode_defaults %{keys: :strings, strings: :reference, floats: :native, objects: :maps}
 
   @doc """
   Parses a JSON value from `input` iodata.
@@ -50,6 +56,10 @@ defmodule Jason do
       * `:maps` (default) - objects are decoded as maps
       * `:ordered_objects` - objects are decoded as `Jason.OrderedObject` structs
 
+    * `:extract` - selects a value by string keys and zero-based array indices.
+      It may be combined only with `decode: :base64` to return decoded bytes.
+      See `extract/3` for details and error handling.
+
   ## Decoding keys to atoms
 
   The `:atoms` option uses the `String.to_atom/1` call that can create atoms at runtime.
@@ -64,10 +74,18 @@ defmodule Jason do
       iex> Jason.decode("invalid")
       {:error, %Jason.DecodeError{data: "invalid", position: 0, token: nil}}
   """
-  @spec decode(iodata, [decode_opt]) :: {:ok, term} | {:error, DecodeError.t()}
-  def decode(input, opts \\ []) do
-    input = IO.iodata_to_binary(input)
-    Decoder.parse(input, format_decode_opts(opts))
+  @spec decode(iodata, [decode_opt]) :: {:ok, term} | {:error, DecodeError.t() | %ArgumentError{}}
+  def decode(input, opts \\ [])
+  def decode(input, []), do: Decoder.parse(IO.iodata_to_binary(input), @decode_defaults)
+  def decode(input, [{:extract, path} | opts]), do: extract(input, path, opts)
+  def decode(input, [decode: codec, extract: path]), do: extract(input, path, decode: codec)
+
+  def decode(input, opts) do
+    case Enum.into(opts, @decode_defaults) do
+      %{extract: _} -> {:error, ArgumentError.exception("unexpected options with :extract")}
+      %{decode: _} -> {:error, ArgumentError.exception(":decode requires :extract")}
+      options -> Decoder.parse(IO.iodata_to_binary(input), options)
+    end
   end
 
   @doc """
@@ -81,20 +99,24 @@ defmodule Jason do
       iex> Jason.decode!("{}")
       %{}
 
+      iex> Jason.decode!(~S({"media":{"payload":"SGk="}}), extract: ["media", "payload"], decode: :base64)
+      "Hi"
+
       iex> Jason.decode!("invalid")
       ** (Jason.DecodeError) unexpected byte at position 0: 0x69 ("i")
 
   """
   @spec decode!(iodata, [decode_opt]) :: term | no_return
-  def decode!(input, opts \\ []) do
+  def decode!(input, opts \\ [])
+  def decode!(input, [{:extract, path} | opts]), do: Decoder.extract(input, path, opts)
+  def decode!(input, [decode: codec, extract: path]), do: extract!(input, path, decode: codec)
+
+  def decode!(input, opts) do
     case decode(input, opts) do
       {:ok, result} -> result
       {:error, error} -> raise error
     end
   end
-
-  @type extract_path :: [String.t() | non_neg_integer()]
-  @type extract_opt :: {:decode, :base64}
 
   @doc """
   Extracts a value using string keys and zero-based array indices.
@@ -263,9 +285,5 @@ defmodule Jason do
 
   defp format_encode_opts(opts) do
     Enum.into(opts, %{escape: :json, maps: :naive})
-  end
-
-  defp format_decode_opts(opts) do
-    Enum.into(opts, %{keys: :strings, strings: :reference, floats: :native, objects: :maps})
   end
 end

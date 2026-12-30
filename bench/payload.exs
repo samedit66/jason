@@ -8,6 +8,8 @@ defmodule PayloadBench do
   def run do
     jobs = [
       {"Jason.decode! + Base.decode64!", &baseline/1},
+      {"Jason.decode! with extract",
+       fn frame -> Jason.decode!(frame, extract: ["media", "payload"], decode: :base64) end},
       {"Jason.extract!",
        fn frame -> Jason.extract!(frame, ["media", "payload"], decode: :base64) end}
     ]
@@ -36,8 +38,7 @@ defmodule PayloadBench do
       if System.get_env("RAW") == "1" do
         jobs ++
           [
-            {"Direct NIF",
-             fn frame -> Jason.Native.extract_pair(frame, "media", "payload", 1024) end}
+            {"Direct NIF", fn frame -> Jason.Native.extract_pair(frame, "media", "payload") end}
           ]
       else
         jobs

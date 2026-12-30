@@ -167,17 +167,21 @@ defmodule Jason.Decoder do
     @integer_digit_limit apply(Application, :get_env, [:jason, :decoding_integer_digit_limit, 1024])
   end
 
-  # Pass two binary keys directly to avoid unpacking a list in the NIF.
-  # Match the atoms separately so the VM need not compare a literal keyword list.
-  def extract(data, [first, second] = path, [{option, codec}])
-      when option === :decode and codec === :base64 and is_binary(data) and
-             byte_size(data) <= 8192 and is_binary(first) and is_binary(second) do
-    case Jason.Native.extract_pair(data, first, second, @integer_digit_limit) do
-      :fallback -> extract_fallback(data, path, true)
-      bytes -> bytes
+  # The short NIF uses the default limit. Custom limits go through
+  # extract_native/3, which passes the configured value to Rust.
+  if @integer_digit_limit == 1024 do
+    # Pass two binary keys directly to avoid unpacking a list in the NIF.
+    # Match the atoms separately so the VM need not compare a literal keyword list.
+    def extract(data, [first, second] = path, [{option, codec}])
+        when option === :decode and codec === :base64 and is_binary(data) and
+               byte_size(data) <= 8192 and is_binary(first) and is_binary(second) do
+      case Jason.Native.extract_pair(data, first, second) do
+        :fallback -> extract_fallback(data, path, true)
+        bytes -> bytes
+      end
+    catch
+      :error, :nif_not_loaded -> extract_fallback(data, path, true)
     end
-  catch
-    :error, :nif_not_loaded -> extract_fallback(data, path, true)
   end
 
   def extract(input, path, opts) when is_list(path) do

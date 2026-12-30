@@ -83,20 +83,23 @@ An empty path selects the root. Missing fields are errors. A JSON null
 returns `{:ok, nil}`.
 
 ```elixir
-{:ok, value} = Jason.extract(json, ["items", 0, "name"])
-bytes = Jason.extract!(frame, ["media", "payload"], decode: :base64)
+{:ok, value} = Jason.decode(json, extract: ["items", 0, "name"])
+bytes = Jason.decode!(frame, extract: ["media", "payload"], decode: :base64)
 ```
 
-The optional `decode: :base64` requires a standard Base64 string. The bang
-function raises `Jason.DecodeError` on invalid JSON and `ArgumentError` for
-a missing path, invalid options or invalid Base64. The former
-`Jason.Media.decode_payload!(frame)` call is replaced by the second example.
+The same operations are available through `Jason.extract/3` and
+`Jason.extract!/3`. Both interfaces validate the entire document. The
+`extract:` option works alone or with `decode: :base64`. Other decoder
+options cannot be combined with extraction. The bang functions raise
+`Jason.DecodeError` for invalid JSON and `ArgumentError` for a missing
+path, invalid options or invalid Base64.
 
 Rust validates the entire document and builds BEAM terms only for the selected
 value. It can decode Base64 directly into a BEAM binary with `base64-simd`.
 Deep paths, duplicate target keys and unsupported inputs use the full
 decoder. For repeated Base64 lookups with two string keys, each scheduler
-thread can reuse one validated layout up to 1024 bytes. It checks both keys,
+thread keeps up to eight layouts for inputs up to 1024 bytes, using about
+17 KiB per thread. Input length selects a slot. Rust checks both keys,
 document structure and string contents on every call. The layout stores no
 payload bytes. On AArch64 with NEON, cached layouts can combine structural
 validation with Base64 decoding for fields of 92–680 encoded bytes. Other
